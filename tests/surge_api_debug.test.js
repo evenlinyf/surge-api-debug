@@ -4,7 +4,7 @@ const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
 
-const CURRENT_VERSION = "1.0.0";
+const CURRENT_VERSION = "1.1.0";
 
 const scriptSource = fs.readFileSync(
   path.join(__dirname, "../surge_api_debug.js"),
@@ -101,6 +101,136 @@ function createModuleInstance(persistentStore, options = {}) {
     })
   };
 }
+
+test("append adds exactly one typed item to an existing array", () => {
+  for (const [value,value_type,expected] of [
+    ['{"id":2,"label":"A&B"}',"json",{id:2,label:"A&B"}],
+    ["[2,3]","json",[2,3]], ["2","number",2], ["true","boolean",true],
+    ["ignored","null",null], ["tail","string","tail"], ["@empty","json",""]
+  ]) {
+    const { result } = runScript({
+      argument:`target=body&action=append&path=data.items&value=${value}&value_type=${value_type}`,
+      body:'{"data":{"items":[{"id":1}],"keep":true}}'
+    });
+    assert.deepEqual(JSON.parse(result.body),{data:{items:[{id:1},expected],keep:true}});
+  }
+});
+
+test("append concatenates existing strings literally and keeps the value decoder", () => {
+  const { result } = runScript({
+    argument:"target=body&action=append&path=data.text&value= 后缀%26${old} 100%&value_type=string",
+    body:'{"data":{"text":"原文"}}'
+  });
+  assert.equal(JSON.parse(result.body).data.text,"原文 后缀&${old} 100%");
+  const empty = runScript({
+    argument:"target=body&action=append&path=data.text&value=tail&value_type=string",
+    body:'{"data":{"text":""}}'
+  });
+  assert.equal(JSON.parse(empty.result.body).data.text,"tail");
+});
+
+test("append supports explicit JSON root arrays and strings in both directions", () => {
+  for (const direction of ["request","response"]) {
+    for (const [body,value,value_type,expected] of [
+      ['[]','{"id":1}',"json",[{id:1}]],
+      ['"old"',"tail","string","oldtail"],
+      ['[1]',"[2,3]","json",[1,[2,3]]]
+    ]) {
+      const {result} = runScript({direction,body,
+        argument:`target=body&action=append&path=$&value=${value}&value_type=${value_type}`});
+      assert.deepEqual(JSON.parse(result.body),expected);
+    }
+  }
+});
+
+test("append uses existing array indexes without growing out-of-range indexes", () => {
+  const argument="target=body&action=append&path=items[0]&value=tail&value_type=string";
+  const {result} = runScript({argument,body:'{"items":["old",[]]}' });
+  assert.deepEqual(JSON.parse(result.body),{items:["oldtail",[]]});
+  const nested = runScript({argument:argument.replace("items[0]","items[1]"),body:'{"items":["old",[]]}' });
+  assert.deepEqual(JSON.parse(nested.result.body),{items:["old",["tail"]]});
+  for (const path of ["items[2]","items[-1]","items.length"]) {
+    assert.deepEqual(Object.keys(runScript({body:'{"items":["old",[]]}',
+      argument:argument.replace("items[0]",path)}).result),[]);
+  }
+});
+
+test("append rejects missing, scalar and object targets without consuming quota or delay", () => {
+  for (const existing of [undefined,null,1,true,{}]) {
+    const module=createModuleInstance(createPersistentStore(),{
+      action:"append",path:"data.item",value:'{"id":2}',value_type:"json",delay_ms:"13"
+    });
+    const rejected=module.hit({body:JSON.stringify({data:existing===undefined?{}:{item:existing}})});
+    assert.deepEqual(Object.keys(rejected.result),[]);
+    assert.deepEqual(rejected.timers,[]);
+    assert.ok(rejected.logs.some(line=>line.includes("[已跳过]") && /append|path not found/.test(line)));
+    const applied=module.hit({body:'{"data":{"item":[]}}'});
+    assert.deepEqual(JSON.parse(applied.result.body).data.item,[{id:2}]);
+    assert.deepEqual(applied.timers,[13]);
+  }
+});
+
+test("append to a string accepts only string values without implicit coercion", () => {
+  for (const [value,value_type] of [["2","number"],["true","boolean"],["x","null"],['{"id":2}',"json"],["[]","json"]]) {
+    const {result,timers,logs}=runScript({body:'{"text":"old"}',
+      argument:`target=body&action=append&path=text&value=${value}&value_type=${value_type}&hit_limit=0&delay_ms=13`});
+    assert.deepEqual(Object.keys(result),[]);
+    assert.deepEqual(timers,[]);
+    assert.ok(logs.some(line=>line.includes("[已跳过]") && line.includes("string")));
+  }
+  const {result}=runScript({body:'{"text":"old"}',
+    argument:'target=body&action=append&path=text&value="tail"&value_type=json'});
+  assert.equal(JSON.parse(result.body).text,"oldtail");
+});
+
+test("filtered append dispatches by each target's type and counts the whole request once", () => {
+  const module=createModuleInstance(createPersistentStore(),{
+    action:"append",path:"items[?(@.id == 1)].value",value:"!",delay_ms:"9"
+  });
+  const body=JSON.stringify({items:[
+    {id:1,value:[]},{id:1,value:"old"},{id:1,value:2},{id:1}, {id:2,value:[]}
+  ]});
+  const first=module.hit({body});
+  assert.deepEqual(JSON.parse(first.result.body),{items:[
+    {id:1,value:["!"]},{id:1,value:"old!"},{id:1,value:2},{id:1},{id:2,value:[]}
+  ]});
+  assert.deepEqual(first.timers,[9]);
+  assert.ok(first.logs.some(line=>line.includes("[已应用]") && line.includes("matched=4, changed=2, skipped=2")));
+  assert.deepEqual(Object.keys(module.hit({body}).result),[]);
+  assert.deepEqual(module.hit({body}).timers,[]);
+});
+
+test("append honors skipped hits and per-interface manual resets", () => {
+  const store=createPersistentStore();
+  const array=createModuleInstance(store,{action:"append",path:"data",value:"2",value_type:"number",hit_limit:"-1"});
+  const text=createModuleInstance(store,{url:"^https://example.com/messages$",action:"append",path:"data",value:"tail"});
+  assert.equal(array.hit({body:'{"data":[]}'}).result.body,undefined);
+  assert.deepEqual(JSON.parse(array.hit({body:'{"data":[]}'}).result.body).data,[2]);
+  assert.deepEqual(JSON.parse(array.hit({body:'{"data":[]}'}).result.body).data,[2]);
+  assert.equal(JSON.parse(text.hit({body:'{"data":"old"}'}).result.body).data,"oldtail");
+  assert.equal(text.hit({body:'{"data":"old"}'}).result.body,undefined);
+  assert.equal(array.panel("button",{argument:text.resetArgument}).result.style,"good");
+  assert.equal(array.hit({body:'{"data":[]}'}).result.body,undefined);
+  assert.equal(text.hit({body:'{"data":"old"}'}).result.body,undefined);
+});
+
+test("append rejects missing paths, non-Body targets and malformed inputs", () => {
+  for (const argument of [
+    "target=body&action=append&value=x&value_type=string",
+    "target=header&action=append&path=X-Test&value=x",
+    "target=url&action=append&path=$&value=x",
+    "target=status&action=append&path=$&value=200",
+    "target=body&action=append&path=$&value={&value_type=json"
+  ]) {
+    const {result,timers}=runScript({argument:argument+"&hit_limit=0&delay_ms=10",body:'[]'});
+    assert.deepEqual(Object.keys(result),[],argument);
+    assert.deepEqual(timers,[],argument);
+  }
+  for (const body of ["not JSON","{}","1","null","true"]) {
+    const {result}=runScript({argument:"target=body&action=append&path=$&value=x",body});
+    assert.deepEqual(Object.keys(result),[],body);
+  }
+});
 
 test("unapplied operations never delay even with an explicit unlimited hit limit", () => {
   for (const argument of [

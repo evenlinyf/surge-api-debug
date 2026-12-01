@@ -14,10 +14,10 @@
 https://github.com/evenlinyf/surge-api-debug/releases/latest/download/surge_api_debug.sgmodule
 ```
 
-要锁定在 1.0.0，复制下面的固定版地址安装。
+要锁定在 1.1.0，复制下面的固定版地址安装。
 
 ```text
-https://github.com/evenlinyf/surge-api-debug/releases/download/v1.0.0/surge_api_debug.sgmodule
+https://github.com/evenlinyf/surge-api-debug/releases/download/v1.1.0/surge_api_debug.sgmodule
 ```
 
 调试 HTTPS 时，在 Surge 中启用 MITM，并把目标域名加入 MITM 主机名列表。测试设备需要信任 Surge 的 MITM 证书。[Surge HTTP 处理文档](https://manual.nssurge.com/http/overview.html)
@@ -53,7 +53,7 @@ delay_ms=0
 | `url` | 匹配完整请求 URL 的正则。可用 `^` 和 `$` 限定起止，用 `\.` 匹配字面量的点。 |
 | `direction` | `request` 处理请求，`response` 处理响应。默认 `response`。 |
 | `target` | `body`、`header`、`url` 或 `status`。默认 `body`。 |
-| `action` | `set` 写入，`format` 格式化，`remove` 删除，`mock` 模拟响应，`abort` 中断。默认 `set`。 |
+| `action` | `set` 写入，`format` 格式化，`append` 追加，`remove` 删除，`mock` 模拟响应，`abort` 中断。默认 `set`。 |
 | `path` | Body 的 JSON 路径或 Header 名。`path=$` 代表整个 Body，或在不需要路径时用作占位。 |
 | `value` | 写入的值。`@empty` 表示空字符串。`&` 可直接填写，也可以写成 `%26`。删除或中断等操作可填 `ignored`。 |
 | `value_type` | `string`、`number`、`boolean`、`null` 或 `json`。默认 `string`。用于 Body 写入和 Mock。 |
@@ -66,6 +66,7 @@ delay_ms=0
 | `set` | 仅请求 | `url` |
 | `set` | 仅响应 | `status` |
 | `format` | 请求或响应 | `body` 中已有的字符串字段 |
+| `append` | 请求或响应 | JSON Body 中已有的数组或字符串，`path=$` 可指向 JSON 根数组或根字符串 |
 | `remove` | 请求或响应 | `body` 中的字段或数组元素、`header` |
 | `mock` | 仅请求 | 任意，直接返回 HTTP 200 |
 | `abort` | 请求或响应 | 任意，中断连接 |
@@ -95,6 +96,36 @@ value_type=string
 ```
 
 `${old}` 表示当前字段的原值。数组下标用 `[0]` 这样的形式，越界时保持原样。每条路径支持一个筛选器，后面需要跟目标字段。筛选可使用比较运算符、`&&`、`||` 和括号，所有可修改的匹配项都会处理。完全未命中时请求或响应保持原样。
+
+**在数组末尾追加一个 item，或在字符串末尾拼接**
+
+`append` 从 1.1.0 起提供，需要使用同版本的 Module 和 JS。
+
+`append` 按目标字段的原类型处理。数组保留原有元素，并将 `value` 作为一个新 item 加到末尾：
+
+```text
+target=body
+action=append
+path=data.items
+value={"id":2,"name":"new"}
+value_type=json
+```
+
+例如 `[{"id":1}]` 变为 `[{"id":1},{"id":2,"name":"new"}]`。追加值本身是数组时，整个数组作为一个 item 加入，不会展开；追加数字、布尔值或 null 时使用对应的 `value_type`。
+
+已有字符串只接受字符串值，并按字面量在末尾拼接：
+
+```text
+target=body
+action=append
+path=data.message
+value=（追加内容）
+value_type=string
+```
+
+`append` 不解释 `${old}` 占位符，也不把数字或对象隐式转成字符串。可以使用数组下标和筛选路径，例如 `data.groups[?(@.id == 42)].items`；所有可追加的匹配项都会处理，但整次请求只计数、延迟一次。
+
+`path` 必须填写；`path=$` 表示把整个 JSON Body 作为目标数组或字符串（JSON 根字符串必须带 JSON 引号）。字段不存在、父路径缺失、目标为数字/布尔值/null/普通对象，或字符串收到非字符串值时，保持原样并说明原因；这些跳过的操作不计数、不延迟，也不会新建字段。Header、URL 和 Status 不支持 `append`。
 
 **替换整个响应 Body**
 
@@ -204,7 +235,7 @@ node --test scripts/coverage-api-debug.js
 ```sh
 node scripts/check-release.js
 # 手动打 tag 时，还可验证指定 tag 与源码一致：
-node scripts/check-release.js v1.0.0
+node scripts/check-release.js v1.1.0
 ```
 
 最新版安装地址保持不变。[GitHub Release 链接说明](https://docs.github.com/en/repositories/releasing-projects-on-github/linking-to-releases)

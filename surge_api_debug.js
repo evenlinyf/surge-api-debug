@@ -2,13 +2,13 @@
  * surge_api_debug.js
  *
  * 通用 Surge API 调试 / 故障注入脚本。
- * Script Version: 1.0.0
+ * Script Version: 1.1.0
  *
  * Module 参数：
  *   url         由 Module 的 pattern 匹配，按完整正则与方向分别计数和重置
  *   direction   request / response，由 type=http-{{{direction}}} 决定
  *   target      body / header / url / status
- *   action      set / format / remove / mock / abort
+ *   action      set / format / append / remove / mock / abort
  *   path        target 内的具体位置；target=body 时 $ 表示整个 Body
  *               数组可用 [?(@.field == value)] 筛选，匹配项会全部修改
  *   value       新值；@empty 表示空字符串；format 时 ${old} 表示字段原值
@@ -19,6 +19,7 @@
  * 约定：
  *   - target=body + path 非空：修改 JSON Body 指定字段
  *   - action=format：仅 Body 字符串字段，按 ${old} 格式化原值
+ *   - action=append：向已有 Body 数组追加一个 item，或向已有字符串拼接字符串值
  *   - target=body + path=$ 或 path 为空：替换整个 Body
  *   - target=header：path 表示 Header 名
  *   - target=url：仅 request + set
@@ -36,7 +37,7 @@
  */
 
 const PREFIX = "[Surge API Debug]";
-const SCRIPT_VERSION = "1.0.0";
+const SCRIPT_VERSION = "1.1.0";
 
 const args = parseArguments(
   typeof $argument === "string" ? $argument : ""
@@ -115,12 +116,12 @@ function main() {
       return handleMock();
     }
 
-    if (action !== "set" && action !== "format" && action !== "remove") {
-      return invalid(`unsupported action: ${action}`, "action=set/format/remove/mock/abort");
+    if (action !== "set" && action !== "format" && action !== "append" && action !== "remove") {
+      return invalid(`unsupported action: ${action}`, "action=set/format/append/remove/mock/abort");
     }
 
-    if (action === "format" && target !== "body") {
-      return invalid("action=format only supports target=body");
+    if ((action === "format" || action === "append") && target !== "body") {
+      return invalid(`action=${action} only supports target=body`);
     }
 
     switch (target) {
@@ -192,10 +193,25 @@ function handleBody() {
     return invalid("action=format requires a Body field path and value_type=string");
   }
 
+  if (action === "append" && !path) {
+    return invalid("action=append requires a Body path", "path=data.items；JSON 根数组或字符串使用 path=$");
+  }
+
   const value = action === "format" ? rawValue : parseTypedValue(rawValue, valueType);
 
   // path=$ 为 Module 显式根路径；空 path 保留给直接调用者兼容使用
   if (!path || path === "$") {
+    if (action === "append") {
+      const json = parseBodyJson();
+      if (!json.ok) return finish({});
+      const result = appendValue(json.value, value);
+      if (!result.ok) {
+        log(result.message, "已跳过");
+        return finish({});
+      }
+      return applyHit({ body: JSON.stringify(result.value) },
+        `appended to JSON root: ${describeValue(value)}`);
+    }
     const body = serializeWholeBody(value, valueType);
 
     return applyHit(
@@ -219,7 +235,9 @@ function handleBody() {
 
   const result = action === "format"
     ? formatAtPath(json.value, tokens, value)
-    : setAtPath(json.value, tokens, value);
+    : action === "append"
+      ? appendAtPath(json.value, tokens, value)
+      : setAtPath(json.value, tokens, value);
   if (!result.ok) {
     log(result.message, "已跳过");
     return finish({});
@@ -227,7 +245,8 @@ function handleBody() {
 
   return applyHit(
     { body: JSON.stringify(json.value) },
-    `${path} <- ${describeValue(action === "format" ? result.value : value)}`
+    action === "append" ? `appended to ${path}: ${describeValue(value)}`
+      : `${path} <- ${describeValue(action === "format" ? result.value : value)}`
   );
 }
 
@@ -431,7 +450,9 @@ function handleFilteredBody(root, value) {
       ? removeAtPath(item, selection.suffix)
       : action === "format"
         ? formatAtPath(item, selection.suffix, value)
-        : setAtPath(item, selection.suffix, value);
+        : action === "append"
+          ? appendAtPath(item, selection.suffix, value)
+          : setAtPath(item, selection.suffix, value);
     if (!result.ok) {
       // Selected objects can have different shapes. A missing suffix in one
       // object must not prevent changes to the other selected objects.
@@ -447,7 +468,7 @@ function handleFilteredBody(root, value) {
   }
   return applyHit(
     { body: JSON.stringify(root) },
-    `${path} ${action === "remove" ? "removed from" : "set on"} ${changed} item(s); ` +
+    `${path} ${action === "remove" ? "removed from" : action === "append" ? "appended on" : "set on"} ${changed} item(s); ` +
     `matched=${matched.length}, changed=${changed}, skipped=${matched.length - changed}` +
     (skippedReasons.size ? `; 跳过原因：${[...skippedReasons].join("; ")}` : "")
   );
@@ -706,6 +727,31 @@ function setAtPath(root, tokens, value) {
   result.parent[result.key] = value;
 
   return { ok: true };
+}
+
+function appendValue(existing, value) {
+  if (Array.isArray(existing)) {
+    // Append one item even when the new value is an array; never flatten it.
+    return { ok: true, value: [...existing, value] };
+  }
+  if (typeof existing === "string") {
+    return typeof value === "string"
+      ? { ok: true, value: existing + value }
+      : { ok: false, message: `append to string requires a string value: ${path}; 请使用 value_type=string` };
+  }
+  return { ok: false, message: `append target must be an existing array or string: ${path}; 不支持数字、布尔值、null 或对象` };
+}
+
+function appendAtPath(root, tokens, value) {
+  const location = getParent(root, tokens);
+  if (!location.ok) return location;
+  const { parent, key } = location;
+  if (parent == null || !Object.prototype.hasOwnProperty.call(parent, key)) {
+    return { ok: false, message: `path not found: ${path}; append 不会新建字段` };
+  }
+  const result = appendValue(parent[key], value);
+  if (!result.ok) return result;
+  return setAtPath(root, tokens, result.value);
 }
 
 function formatAtPath(root, tokens, template) {
